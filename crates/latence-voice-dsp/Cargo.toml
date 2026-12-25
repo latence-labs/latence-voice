@@ -1,0 +1,10 @@
+[package]
+name = "latence-voice-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ultra-low-latency pure-Rust RNNoise voice denoiser with runtime AVX2+FMA3 SIMD and zero-buffer 480-sample fast-path (Latence Labs)"
+
+[dependencies]
+realfft = "3.4"

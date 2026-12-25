@@ -1,0 +1,439 @@
+//! Ultra-low-latency pure-Rust RNNoise voice denoiser with runtime AVX2+FMA3 SIMD,
+//! pre-planned FFT, zero-buffer 480-sample direct fast-path, fused 80 Hz HPF,
+//! smooth VAD gate, make-up gain, and transparent soft limiter.
+
+#![allow(clippy::needless_range_loop)]
+
+mod features;
+mod pitch;
+mod rnn;
+pub mod util;
+
+use features::DenoiseFeatures;
+use realfft::num_complex::Complex32;
+use rnn::RnnState;
+use std::sync::OnceLock;
+use util::{soft_limit, FtzDazGuard, HighPass2};
+
+pub const FRAME_SIZE_SHIFT: usize = 2;
+pub const FRAME_SIZE: usize = 120 << FRAME_SIZE_SHIFT; // 480 samples = 10.0 ms @ 48 kHz
+pub(crate) const WINDOW_SIZE: usize = 2 * FRAME_SIZE; // 960
+pub const FREQ_SIZE: usize = FRAME_SIZE + 1; // 481
+
+pub(crate) const PITCH_MIN_PERIOD: usize = 60;
+pub(crate) const PITCH_MAX_PERIOD: usize = 768;
+pub(crate) const PITCH_FRAME_SIZE: usize = 960;
+pub(crate) const PITCH_BUF_SIZE: usize = PITCH_MAX_PERIOD + PITCH_FRAME_SIZE;
+
+pub const NB_BANDS: usize = 22;
+pub(crate) const CEPS_MEM: usize = 8;
+pub(crate) const NB_DELTA_CEPS: usize = 6;
+pub const NB_FEATURES: usize = NB_BANDS + 3 * NB_DELTA_CEPS + 2; // 42
+
+pub const EBAND_5MS: [usize; 22] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100,
+];
+
+const PCM16_SCALE: f32 = 32768.0;
+const INV_PCM16_SCALE: f32 = 1.0 / 32768.0;
+
+pub(crate) struct CommonState {
+    pub window: [f32; WINDOW_SIZE],
+    pub dct_table: [f32; NB_BANDS * NB_BANDS],
+    pub wnorm: f32,
+}
+
+static COMMON: OnceLock<CommonState> = OnceLock::new();
+
+pub(crate) fn common() -> &'static CommonState {
+    COMMON.get_or_init(|| {
+        let pi = core::f64::consts::PI;
+        let mut window = [0.0f32; WINDOW_SIZE];
+        for i in 0..FRAME_SIZE {
+            let s = (0.5 * pi * (i as f64 + 0.5) / FRAME_SIZE as f64).sin();
+            let w = (0.5 * pi * s * s).sin() as f32;
+            window[i] = w;
+            window[WINDOW_SIZE - i - 1] = w;
+        }
+        let wnorm = 1.0f32 / window.iter().map(|x| x * x).sum::<f32>();
+
+        let mut dct_table = [0.0f32; NB_BANDS * NB_BANDS];
+        let scale = (2.0 / NB_BANDS as f64).sqrt();
+        for i in 0..NB_BANDS {
+            for j in 0..NB_BANDS {
+                let mut v = ((i as f64 + 0.5) * j as f64 * pi / NB_BANDS as f64).cos() * scale;
+                if j == 0 {
+                    v *= 0.5f64.sqrt();
+                }
+                dct_table[i * NB_BANDS + j] = v as f32;
+            }
+        }
+        CommonState {
+            window,
+            dct_table,
+            wnorm,
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn compute_band_corr(out: &mut [f32; NB_BANDS], x: &[Complex32; FREQ_SIZE], p: &[Complex32; FREQ_SIZE]) {
+    out.fill(0.0);
+    for i in 0..(NB_BANDS - 1) {
+        let band_size = (EBAND_5MS[i + 1] - EBAND_5MS[i]) << FRAME_SIZE_SHIFT;
+        let inv_band = 1.0 / band_size as f32;
+        let base = EBAND_5MS[i] << FRAME_SIZE_SHIFT;
+        for j in 0..band_size {
+            let frac = j as f32 * inv_band;
+            let idx = base + j;
+            let corr = x[idx].re * p[idx].re + x[idx].im * p[idx].im;
+            out[i] += (1.0 - frac) * corr;
+            out[i + 1] += frac * corr;
+        }
+    }
+    out[0] *= 2.0;
+    out[NB_BANDS - 1] *= 2.0;
+}
+
+#[inline]
+pub(crate) fn interp_band_gain(out: &mut [f32; FREQ_SIZE], band_e: &[f32; NB_BANDS]) {
+    out.fill(0.0);
+    for i in 0..(NB_BANDS - 1) {
+        let band_size = (EBAND_5MS[i + 1] - EBAND_5MS[i]) << FRAME_SIZE_SHIFT;
+        let inv_band = 1.0 / band_size as f32;
+        let base = EBAND_5MS[i] << FRAME_SIZE_SHIFT;
+        let b0 = band_e[i];
+        let db = band_e[i + 1] - b0;
+        for j in 0..band_size {
+            out[base + j] = b0 + (j as f32 * inv_band) * db;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn dct(out: &mut [f32], x: &[f32; NB_BANDS]) {
+    let c = common();
+    for i in 0..NB_BANDS {
+        let mut sum = 0.0f32;
+        for j in 0..NB_BANDS {
+            sum = x[j].mul_add(c.dct_table[j * NB_BANDS + i], sum);
+        }
+        out[i] = sum;
+    }
+}
+
+#[inline]
+pub(crate) fn apply_window(output: &mut [f32; WINDOW_SIZE], input: &[f32]) {
+    let w = &common().window;
+    for i in 0..WINDOW_SIZE {
+        output[i] = input[i] * w[i];
+    }
+}
+
+#[inline]
+pub(crate) fn apply_window_in_place(xs: &mut [f32; WINDOW_SIZE], scale: f32) {
+    let w = &common().window;
+    for i in 0..WINDOW_SIZE {
+        xs[i] *= w[i] * scale;
+    }
+}
+
+/// Detect AVX2 + FMA3 support once at runtime.
+pub fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Core 480-sample frame RNNoise denoiser.
+pub struct DenoiseState {
+    lastg: [f32; NB_BANDS],
+    rnn: RnnState,
+    feat: DenoiseFeatures,
+    use_avx2: bool,
+}
+
+impl DenoiseState {
+    pub const FRAME_SIZE: usize = FRAME_SIZE;
+
+    pub fn new() -> Box<Self> {
+        Self::with_simd(has_avx2_fma())
+    }
+
+    pub fn with_simd(use_avx2: bool) -> Box<Self> {
+        Box::new(Self {
+            lastg: [0.0; NB_BANDS],
+            rnn: RnnState::new(use_avx2),
+            feat: DenoiseFeatures::new(use_avx2),
+            use_avx2,
+        })
+    }
+
+    pub fn is_avx2_enabled(&self) -> bool {
+        self.use_avx2
+    }
+
+    pub fn reset(&mut self) {
+        self.lastg.fill(0.0);
+        self.rnn.reset();
+        self.feat.reset();
+    }
+
+    /// Denoise one 480-sample frame (48 kHz mono, PCM16-scaled `[-32768.0, 32767.0]`).
+    /// Returns voice activity probability in `[0.0, 1.0]`.
+    pub fn process_frame(&mut self, output: &mut [f32; FRAME_SIZE], input: &[f32; FRAME_SIZE]) -> f32 {
+        let mut g = [0.0f32; NB_BANDS];
+        let mut gf = [1.0f32; FREQ_SIZE];
+        let mut vad_prob = [0.0f32; 1];
+
+        self.feat.shift_and_filter_input(input);
+        let silence = self.feat.compute_frame_features();
+        if !silence {
+            self.rnn.compute(&mut g, &mut vad_prob, self.feat.features());
+            self.feat.pitch_filter(&g);
+            for i in 0..NB_BANDS {
+                g[i] = g[i].max(0.6 * self.lastg[i]);
+                self.lastg[i] = g[i];
+            }
+            interp_band_gain(&mut gf, &g);
+            self.feat.apply_gain(&gf);
+        }
+
+        self.feat.frame_synthesis(output);
+        vad_prob[0]
+    }
+}
+
+/// Complete real-time mono voice processor with zero-buffer 480-sample direct fast-path:
+/// - Fused 80 Hz Butterworth High-Pass Filter
+/// - AVX2+FMA3 RNNoise (480 samples = 10.0 ms STFT floor on aligned ticks!)
+/// - Smooth VAD gate (2 ms attack / 25 ms release / configurable grace period)
+/// - Output make-up gain (0..+12 dB) + transparent soft limiter (-1.0 dBFS ceiling)
+pub struct VoiceProcessor {
+    denoiser: Box<DenoiseState>,
+    hpf: HighPass2,
+    sample_rate: f32,
+
+    // Parameters (normalized [0.0, 1.0])
+    pub vad_threshold: f32, // 0.00..1.00 (default 0.80 = 80%)
+    pub grace_param: f32,   // 0.00..1.00 -> 0..500 ms (default 0.40 = 200 ms)
+    pub hpf_param: f32,     // 0.00..1.00 -> 0..200 Hz (default 0.40 = 80 Hz)
+    pub gain_param: f32,    // 0.00..1.00 -> 0..+12 dB (default 0.333 = +4.0 dB)
+
+    // Precomputed coefficients
+    output_gain_lin: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+
+    // Fixed frame buffers (zero heap allocation in audio loop)
+    in_buf: [f32; FRAME_SIZE],
+    out_buf: [f32; FRAME_SIZE],
+    pos: usize,
+
+    // Smooth VAD gate state
+    grace_frames_left: u32,
+    gate_target: f32,
+    gate_gain: f32,
+}
+
+impl VoiceProcessor {
+    pub fn new() -> Self {
+        let sr = 48_000.0;
+        let mut p = Self {
+            denoiser: DenoiseState::new(),
+            hpf: HighPass2::new(80.0, sr),
+            sample_rate: sr,
+            vad_threshold: 0.80,
+            grace_param: 0.40,    // 200 ms
+            hpf_param: 0.40,      // 80 Hz
+            gain_param: 4.0 / 12.0, // +4.0 dB broadcast make-up gain
+            output_gain_lin: 1.0,
+            attack_coeff: 0.0,
+            release_coeff: 0.0,
+            in_buf: [0.0; FRAME_SIZE],
+            out_buf: [0.0; FRAME_SIZE],
+            pos: 0,
+            grace_frames_left: 0,
+            gate_target: 0.0,
+            gate_gain: 0.0,
+        };
+        p.update_coeffs();
+        p
+    }
+
+    pub fn is_avx2_enabled(&self) -> bool {
+        self.denoiser.is_avx2_enabled()
+    }
+
+    pub fn set_sample_rate(&mut self, sr: f32) {
+        if sr > 0.0 {
+            self.sample_rate = sr;
+            self.update_coeffs();
+        }
+    }
+
+    pub fn update_coeffs(&mut self) {
+        self.hpf.set_cutoff(self.hpf_param * 200.0, self.sample_rate);
+        let gain_db = self.gain_param * 12.0;
+        self.output_gain_lin = 10.0f32.powf(gain_db * 0.05);
+        self.attack_coeff = 1.0 - (-1.0 / (0.002 * self.sample_rate)).exp();
+        self.release_coeff = 1.0 - (-1.0 / (0.025 * self.sample_rate)).exp();
+    }
+
+    pub fn reset(&mut self) {
+        self.denoiser.reset();
+        self.hpf.reset();
+        self.in_buf.fill(0.0);
+        self.out_buf.fill(0.0);
+        self.pos = 0;
+        self.grace_frames_left = 0;
+        self.gate_target = 0.0;
+        self.gate_gain = 0.0;
+    }
+
+    #[inline(always)]
+    fn update_vad_gate(&mut self, vad: f32, grace_frames_max: u32) {
+        if self.vad_threshold <= 0.001 {
+            self.gate_target = 1.0;
+            self.gate_gain = 1.0;
+        } else if vad >= self.vad_threshold {
+            self.grace_frames_left = grace_frames_max;
+            self.gate_target = 1.0;
+        } else if self.grace_frames_left > 0 {
+            self.grace_frames_left -= 1;
+            self.gate_target = 1.0;
+        } else {
+            self.gate_target = 0.0;
+        }
+    }
+
+    /// Process arbitrary mono buffer (safe for in-place `in_ptr == out_ptr`!).
+    /// Uses ZERO-BUFFER direct 480-sample fast-path whenever `pos == 0 && remaining >= 480`
+    /// (cutting an entire 10 ms frame of latency on standard 10 ms Windows audiodg ticks!).
+    pub unsafe fn process_raw(&mut self, in_ptr: *const f32, out_ptr: *mut f32, n: usize) {
+        let _ftz = FtzDazGuard::enter();
+        let grace_frames_max = ((self.grace_param * 500.0) / 10.0).round() as u32;
+        let atk = self.attack_coeff;
+        let rel = self.release_coeff;
+        let out_scale = INV_PCM16_SCALE * self.output_gain_lin;
+
+        let mut i = 0;
+
+        // ZERO-BUFFER FAST-PATH: when aligned (pos == 0) and at least 480 samples available,
+        // process directly and emit immediately -> 0 extra frame delay (10.0 ms total STFT floor!).
+        while self.pos == 0 && (n - i) >= FRAME_SIZE {
+            for k in 0..FRAME_SIZE {
+                let x = self.hpf.process(*in_ptr.add(i + k));
+                self.in_buf[k] = x * PCM16_SCALE;
+            }
+            let vad = self.denoiser.process_frame(&mut self.out_buf, &self.in_buf);
+            self.update_vad_gate(vad, grace_frames_max);
+
+            let target = self.gate_target;
+            let coeff = if target > self.gate_gain { atk } else { rel };
+            let mut g = self.gate_gain;
+            for k in 0..FRAME_SIZE {
+                g += coeff * (target - g);
+                let y = soft_limit(self.out_buf[k] * out_scale * g);
+                *out_ptr.add(i + k) = y;
+            }
+            self.gate_gain = g;
+            i += FRAME_SIZE;
+        }
+
+        // UNALIGNED FALLBACK (e.g. 528, 256, 128-sample host blocks): seamless ring buffer.
+        while i < n {
+            let x = self.hpf.process(*in_ptr.add(i));
+            self.in_buf[self.pos] = x * PCM16_SCALE;
+            let denoised = self.out_buf[self.pos] * out_scale;
+            self.pos += 1;
+
+            let target = self.gate_target;
+            let coeff = if target > self.gate_gain { atk } else { rel };
+            self.gate_gain += coeff * (target - self.gate_gain);
+            *out_ptr.add(i) = soft_limit(denoised * self.gate_gain);
+
+            if self.pos == FRAME_SIZE {
+                self.pos = 0;
+                let vad = self.denoiser.process_frame(&mut self.out_buf, &self.in_buf);
+                self.update_vad_gate(vad, grace_frames_max);
+            }
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_matches_scalar_reference() {
+        let mut s_scalar = DenoiseState::with_simd(false);
+        let mut s_avx2 = DenoiseState::with_simd(has_avx2_fma());
+
+        let mut max_err = 0.0f32;
+        let mut max_vad_err = 0.0f32;
+        for frame_idx in 0..30 {
+            let mut input = [0.0f32; FRAME_SIZE];
+            for k in 0..FRAME_SIZE {
+                let t = (frame_idx * FRAME_SIZE + k) as f32 / 48_000.0;
+                input[k] = 5000.0 * (2.0 * core::f32::consts::PI * 180.0 * t).sin()
+                    + 2500.0 * (2.0 * core::f32::consts::PI * 360.0 * t).sin()
+                    + 300.0 * ((k as f32 * 13.7).sin());
+            }
+            let mut o1 = [0.0f32; FRAME_SIZE];
+            let mut o2 = [0.0f32; FRAME_SIZE];
+            let v1 = s_scalar.process_frame(&mut o1, &input);
+            let v2 = s_avx2.process_frame(&mut o2, &input);
+            max_vad_err = max_vad_err.max((v1 - v2).abs());
+            for k in 0..FRAME_SIZE {
+                max_err = max_err.max((o1[k] - o2[k]).abs());
+            }
+        }
+        assert!(max_vad_err < 1e-4, "VAD mismatch: {max_vad_err}");
+        assert!(max_err < 0.05, "Sample mismatch (PCM16 scale): {max_err}");
+    }
+
+    #[test]
+    fn fast_path_has_single_frame_stft_latency() {
+        let mut proc = VoiceProcessor::new();
+        proc.vad_threshold = 0.0;
+        proc.hpf_param = 0.0;
+        proc.gain_param = 0.0;
+        proc.update_coeffs();
+
+        let sr = 48_000usize;
+        let onset = 24_000usize; // 500 ms (exact multiple of 480)
+        let mut sig = vec![0.0f32; sr];
+        for i in onset..sr {
+            let tt = (i - onset) as f32 / sr as f32;
+            sig[i] = 0.25 * (2.0 * core::f32::consts::PI * 180.0 * tt).sin()
+                + 0.15 * (2.0 * core::f32::consts::PI * 360.0 * tt).sin();
+        }
+        let mut out = vec![0.0f32; sr];
+        for chunk_start in (0..sr).step_by(FRAME_SIZE) {
+            unsafe {
+                proc.process_raw(
+                    sig.as_ptr().add(chunk_start),
+                    out.as_mut_ptr().add(chunk_start),
+                    FRAME_SIZE,
+                );
+            }
+        }
+        let first_idx = out
+            .iter()
+            .position(|&v| v.abs() > 0.01)
+            .expect("signal must emerge");
+        let onset_delay = first_idx - onset;
+        assert!(
+            onset_delay <= 500,
+            "Expected <= 10.4 ms (~480 samples) onset latency on aligned 480-sample fast-path, got {onset_delay} samples"
+        );
+    }
+}

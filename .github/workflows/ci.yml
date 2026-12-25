@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (release)
+        run: cargo test --release --workspace
+
+      - name: Build VST2 plugin DLL (release)
+        run: cargo build --release -p latence-voice-vst
+
+      - name: Build self-contained CLI with embedded VST2 DLL
+        run: cargo build --release -p latence-voice-cli --features embed-vst
+
+      - name: Upload latence-voice.exe and latence_voice_vst.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: latence-voice-win64
+          path: |
+            target/release/latence-voice.exe
+            target/release/latence_voice_vst.dll
+          if-no-files-found: error

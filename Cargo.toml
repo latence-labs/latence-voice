@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/latence-voice-dsp",
+    "crates/latence-voice-vst",
+    "crates/latence-voice-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/latence-labs/latence-voice"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,34 @@
+[package]
+name = "latence-voice-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight self-contained setup, benchmark, USB sidetone control, and rollback utility for latence-voice (Latence Labs)"
+
+[[bin]]
+name = "latence-voice"
+path = "src/main.rs"
+
+[features]
+default = []
+embed-vst = []
+
+[dependencies]
+latence-voice-dsp = { path = "../latence-voice-dsp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_Security",
+] }
