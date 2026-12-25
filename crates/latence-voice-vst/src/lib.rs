@@ -5,7 +5,7 @@
 
 use core::ffi::{c_float, c_void};
 use core::ptr;
-use latence_voice_dsp::{VoiceProcessor, FRAME_SIZE};
+use latence_voice_dsp::{ProcessingMode, VoiceProcessor, FRAME_SIZE};
 
 const VST_MAGIC: i32 = 0x5673_7450; // 'VstP'
 const EFF_FLAGS_CAN_REPLACING: i32 = 1 << 4;
@@ -108,6 +108,7 @@ unsafe extern "C" fn dispatcher(
                 1 => write_cstr(ptr_arg, "ms", 8),
                 2 => write_cstr(ptr_arg, "Hz", 8),
                 3 => write_cstr(ptr_arg, "dB", 8),
+                4 => write_cstr(ptr_arg, "", 8),
                 _ => write_cstr(ptr_arg, "", 8),
             }
             0
@@ -121,6 +122,11 @@ unsafe extern "C" fn dispatcher(
                     1 => format!("{:.0}", st.grace_param * 500.0),
                     2 => format!("{:.0}", st.hpf_param * 200.0),
                     3 => format!("+{:.1}", st.gain_param * 12.0),
+                    4 => match st.mode {
+                        ProcessingMode::Ai10ms => "AI 10ms".into(),
+                        ProcessingMode::ZeroLatency0ms => "Zero 0ms".into(),
+                        ProcessingMode::Bypass => "Bypass".into(),
+                    },
                     _ => String::new(),
                 };
                 write_cstr(ptr_arg, &s, 16);
@@ -134,6 +140,7 @@ unsafe extern "C" fn dispatcher(
                 1 => write_cstr(ptr_arg, "Grace Period", 32),
                 2 => write_cstr(ptr_arg, "HPF Cutoff", 32),
                 3 => write_cstr(ptr_arg, "Output Gain", 32),
+                4 => write_cstr(ptr_arg, "Mode", 32),
                 _ => write_cstr(ptr_arg, "", 32),
             }
             0
@@ -165,7 +172,7 @@ unsafe extern "C" fn dispatcher(
             write_cstr(ptr_arg, "Latence Voice AVX2 Denoiser", 64);
             1
         }
-        49 => 100, // v0.1.0
+        49 => 200, // v0.2.0
         58 => 2400,
         _ => 0,
     }
@@ -182,8 +189,14 @@ unsafe extern "C" fn set_parameter(effect: *mut AEffect, index: i32, parameter: 
     let st = &mut *state_ptr;
     let p = parameter.clamp(0.0, 1.0);
     match index {
-        0 => st.vad_threshold = p,
-        1 => st.grace_param = p,
+        0 => {
+            st.vad_threshold = p;
+            st.update_coeffs();
+        }
+        1 => {
+            st.grace_param = p;
+            st.update_coeffs();
+        }
         2 => {
             st.hpf_param = p;
             st.update_coeffs();
@@ -191,6 +204,19 @@ unsafe extern "C" fn set_parameter(effect: *mut AEffect, index: i32, parameter: 
         3 => {
             st.gain_param = p;
             st.update_coeffs();
+        }
+        4 => {
+            st.mode = if p < 0.33 {
+                ProcessingMode::Ai10ms
+            } else if p < 0.67 {
+                ProcessingMode::ZeroLatency0ms
+            } else {
+                ProcessingMode::Bypass
+            };
+            (*effect).initial_delay = match st.mode {
+                ProcessingMode::Ai10ms => FRAME_SIZE as i32,
+                ProcessingMode::ZeroLatency0ms | ProcessingMode::Bypass => 0,
+            };
         }
         _ => {}
     }
@@ -210,6 +236,11 @@ unsafe extern "C" fn get_parameter(effect: *mut AEffect, index: i32) -> c_float 
         1 => st.grace_param,
         2 => st.hpf_param,
         3 => st.gain_param,
+        4 => match st.mode {
+            ProcessingMode::Ai10ms => 0.0,
+            ProcessingMode::ZeroLatency0ms => 0.5,
+            ProcessingMode::Bypass => 1.0,
+        },
         _ => 0.0,
     }
 }
@@ -244,7 +275,7 @@ fn create_effect() -> *mut AEffect {
         set_parameter,
         get_parameter,
         num_programs: 0,
-        num_params: 4,
+        num_params: 5,
         num_inputs: 1,
         num_outputs: 1,
         flags: EFF_FLAGS_CAN_REPLACING,
@@ -257,7 +288,7 @@ fn create_effect() -> *mut AEffect {
         object: Box::into_raw(state) as *mut c_void,
         user: ptr::null_mut(),
         unique_id: 0x4C56_3031, // 'LV01'
-        version: 100,
+        version: 200,
         process_replacing,
         process_double_replacing: ptr::null(),
         future: [0u8; 56],

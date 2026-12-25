@@ -27,6 +27,8 @@ pub struct EndpointBackup {
 pub struct BackupSnapshot {
     pub version: u32,
     pub timestamp_utc: String,
+    #[serde(default)]
+    pub install_kind: String, // "native-apo" | "eqapo"
     pub capture: EndpointBackup,
     pub render: Option<EndpointBackup>,
     pub child_apo_existed: bool,

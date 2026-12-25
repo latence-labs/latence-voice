@@ -1,0 +1,27 @@
+[package]
+name = "latence-voice-apo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native pure-Rust Windows COM SFX Audio Processing Object (runs directly inside audiodg.exe, zero Equalizer APO required, live 0 ms / 10 ms hot-reload)"
+
+[lib]
+name = "latence_voice_apo"
+crate-type = ["cdylib"]
+
+[dependencies]
+latence-voice-dsp = { path = "../latence-voice-dsp" }
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell_PropertiesSystem",
+] }

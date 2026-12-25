@@ -26,17 +26,18 @@ jobs:
       - name: Run workspace tests (release)
         run: cargo test --release --workspace
 
-      - name: Build VST2 plugin DLL (release)
-        run: cargo build --release -p latence-voice-vst
+      - name: Build Native APO and VST2 plugin DLLs (release)
+        run: cargo build --release -p latence-voice-apo -p latence-voice-vst
 
-      - name: Build self-contained CLI with embedded VST2 DLL
-        run: cargo build --release -p latence-voice-cli --features embed-vst
+      - name: Build self-contained CLI with embedded APO and VST2 DLLs
+        run: cargo build --release -p latence-voice-cli --features embed-all
 
-      - name: Upload latence-voice.exe and latence_voice_vst.dll
+      - name: Upload latence-voice.exe, latence_voice_apo.dll, and latence_voice_vst.dll
         uses: actions/upload-artifact@v4
         with:
           name: latence-voice-win64
           path: |
             target/release/latence-voice.exe
+            target/release/latence_voice_apo.dll
             target/release/latence_voice_vst.dll
           if-no-files-found: error

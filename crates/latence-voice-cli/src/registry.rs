@@ -12,6 +12,9 @@ use windows::Win32::System::Registry::{
 };
 
 pub const EQAPO_PREMIX_CLSID: &str = "{EACD2258-FCAC-4FF4-B36D-419E924A6D79}";
+pub const LATENCE_APO_CLSID: &str = "{7A41E9C0-4C4E-4B1B-9F2A-8E5D1A70C301}";
+pub const LATENCE_APO_DIR: &str = r"C:\Program Files\LatenceVoice";
+pub const IID_IAUDIO_PROCESSING_OBJECT: &str = "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}";
 pub const PKEY_FX_ASSOCIATION: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0";
 pub const PKEY_FX_SFX_CLSID: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 pub const PKEY_SFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
@@ -245,12 +248,19 @@ pub fn is_elevated() -> bool {
 }
 
 pub fn restart_audiosrv() -> Result<(), String> {
+    // Use Stop-Service -Force followed by Start-Service Audiosrv (NOT Restart-Service!),
+    // because Restart-Service attempts to restart disabled dependent OEM services (e.g.
+    // RtkAudioUniversalService) and fails leaving Audiosrv stopped.
     let status = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Restart-Service -Name Audiosrv -Force"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Stop-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; Start-Service -Name Audiosrv",
+        ])
         .status()
-        .map_err(|e| format!("Failed to invoke Restart-Service: {e}"))?;
+        .map_err(|e| format!("Failed to restart Audiosrv: {e}"))?;
     if !status.success() {
-        return Err("Restart-Service Audiosrv failed (run as Administrator)".to_string());
+        return Err("Start-Service Audiosrv failed (run as Administrator)".to_string());
     }
     std::thread::sleep(std::time::Duration::from_millis(1200));
     Ok(())
@@ -259,6 +269,168 @@ pub fn restart_audiosrv() -> Result<(), String> {
 pub fn grant_audiodg_read_acl(dll_path: &std::path::Path) {
     let p = dll_path.to_string_lossy().to_string();
     let _ = Command::new("icacls")
-        .args([&p, "/grant", "*S-1-5-32-545:(RX)", "/grant", "*S-1-15-2-1:(RX)"])
+        .args([
+            &p,
+            "/grant",
+            "*S-1-5-19:(RX)",
+            "/grant",
+            "*S-1-5-32-545:(RX)",
+            "/grant",
+            "*S-1-15-2-1:(RX)",
+        ])
         .output();
+}
+
+pub fn grant_params_acl(params_path: &std::path::Path) {
+    let p = params_path.to_string_lossy().to_string();
+    // LOCAL SERVICE (audiodg.exe) gets RX (traverse dir + read file); Authenticated Users get M for admin-free hot-reload!
+    let _ = Command::new("icacls")
+        .args([
+            &p,
+            "/grant",
+            "*S-1-5-19:(RX)",
+            "/grant",
+            "*S-1-5-11:(M)",
+            "/grant",
+            "*S-1-15-2-1:(RX)",
+        ])
+        .output();
+}
+
+pub fn register_native_apo_com(dll_path: &std::path::Path) -> Result<(), String> {
+    let clsid_key = format!(r"SOFTWARE\Classes\CLSID\{LATENCE_APO_CLSID}");
+    let inproc_key = format!(r"{clsid_key}\InprocServer32");
+    let apo_key = format!(
+        r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{LATENCE_APO_CLSID}"
+    );
+    let dll_str = dll_path.to_string_lossy().to_string();
+
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &clsid_key,
+        "",
+        &SavedRegValue::String("Latence Voice Native APO".into()),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &inproc_key,
+        "",
+        &SavedRegValue::String(dll_str),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &inproc_key,
+        "ThreadingModel",
+        &SavedRegValue::String("Both".into()),
+        true,
+    )?;
+
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "FriendlyName",
+        &SavedRegValue::String("Latence Voice Native APO".into()),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "Copyright",
+        &SavedRegValue::String("Copyright (c) 2026 Latence Labs".into()),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MajorVersion",
+        &SavedRegValue::Dword(2),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MinorVersion",
+        &SavedRegValue::Dword(0),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "Flags",
+        &SavedRegValue::Dword(15),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MinInputConnections",
+        &SavedRegValue::Dword(1),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MaxInputConnections",
+        &SavedRegValue::Dword(1),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MinOutputConnections",
+        &SavedRegValue::Dword(1),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MaxOutputConnections",
+        &SavedRegValue::Dword(1),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "MaxInstances",
+        &SavedRegValue::Dword(u32::MAX),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "NumAPOInterfaces",
+        &SavedRegValue::Dword(1),
+        true,
+    )?;
+    write_value(
+        HKEY_LOCAL_MACHINE,
+        &apo_key,
+        "APOInterface0",
+        &SavedRegValue::String(IID_IAUDIO_PROCESSING_OBJECT.into()),
+        true,
+    )?;
+    Ok(())
+}
+
+pub fn unregister_native_apo_com() {
+    delete_tree(
+        HKEY_LOCAL_MACHINE,
+        &format!(r"SOFTWARE\Classes\CLSID\{LATENCE_APO_CLSID}"),
+    );
+    delete_tree(
+        HKEY_LOCAL_MACHINE,
+        &format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{LATENCE_APO_CLSID}"),
+    );
+}
+
+pub fn is_native_apo_registered() -> bool {
+    key_exists(
+        HKEY_LOCAL_MACHINE,
+        &format!(r"SOFTWARE\Classes\CLSID\{LATENCE_APO_CLSID}\InprocServer32"),
+    ) && key_exists(
+        HKEY_LOCAL_MACHINE,
+        &format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{LATENCE_APO_CLSID}"),
+    )
 }

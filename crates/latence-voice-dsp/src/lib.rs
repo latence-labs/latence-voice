@@ -209,18 +209,135 @@ impl DenoiseState {
     }
 }
 
-/// Complete real-time mono voice processor with zero-buffer 480-sample direct fast-path:
-/// - Fused 80 Hz Butterworth High-Pass Filter
-/// - AVX2+FMA3 RNNoise (480 samples = 10.0 ms STFT floor on aligned ticks!)
-/// - Smooth VAD gate (2 ms attack / 25 ms release / configurable grace period)
-/// - Output make-up gain (0..+12 dB) + transparent soft limiter (-1.0 dBFS ceiling)
+/// Processing mode selectable live (zero restart):
+/// - `Ai10ms` (0): RNNoise AVX2+FMA3 spectral denoiser + VAD gate + HPF + soft limiter (10.00 ms group delay)
+/// - `ZeroLatency0ms` (1): Pure time-domain HPF + hysteresis noise gate + soft limiter (0.00 ms / 0 samples delay)
+/// - `Bypass` (2): Direct bit-transparent passthrough (0.00 ms delay)
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessingMode {
+    Ai10ms = 0,
+    ZeroLatency0ms = 1,
+    Bypass = 2,
+}
+
+impl ProcessingMode {
+    #[inline]
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::ZeroLatency0ms,
+            2 => Self::Bypass,
+            _ => Self::Ai10ms,
+        }
+    }
+}
+
+pub const LIVE_PARAMS_MAGIC: u32 = 0x4C56_5032; // "LVP2"
+pub const LIVE_PARAMS_PATH: &str = r"C:\ProgramData\LatenceVoice\params.bin";
+pub const APO_CLSID_STR: &str = "{7A41E9C0-4C4E-4B1B-9F2A-8E5D1A70C301}";
+
+/// Lock-free 64-byte shared-memory parameter block exchanged between `latence-voice.exe`
+/// (or the Latence UI) and the native `latence_voice_apo.dll` inside `audiodg.exe`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct LiveParams {
+    pub magic: u32,
+    pub seq: u32,
+    pub mode: u32,          // 0 = AI 10 ms, 1 = Zero-Latency 0 ms, 2 = Bypass
+    pub vad_threshold: f32, // 0.0..1.0 (default 0.80)
+    pub grace_ms: f32,      // 0.0..500.0 (default 200.0)
+    pub hpf_hz: f32,        // 0.0..200.0 (default 80.0)
+    pub gain_db: f32,       // 0.0..12.0 (default 4.0)
+    pub _reserved: [u32; 9],
+}
+
+impl Default for LiveParams {
+    fn default() -> Self {
+        Self {
+            magic: LIVE_PARAMS_MAGIC,
+            seq: 2,
+            mode: ProcessingMode::Ai10ms as u32,
+            vad_threshold: 0.80,
+            grace_ms: 200.0,
+            hpf_hz: 80.0,
+            gain_db: 4.0,
+            _reserved: [0; 9],
+        }
+    }
+}
+
+/// Read current `LiveParams` from `path`, falling back to `LiveParams::default()`.
+pub fn read_live_params(path: &std::path::Path) -> LiveParams {
+    let Ok(bytes) = std::fs::read(path) else {
+        return LiveParams::default();
+    };
+    if bytes.len() < core::mem::size_of::<LiveParams>() {
+        return LiveParams::default();
+    }
+    let lp = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const LiveParams) };
+    if lp.magic == LIVE_PARAMS_MAGIC {
+        lp
+    } else {
+        LiveParams::default()
+    }
+}
+
+/// Atomically publish `LiveParams` to `path` WITHOUT truncating the file (Windows forbids
+/// truncating files mapped via `MapViewOfFile` in `audiodg.exe` — error 1224).
+/// Bumps `seq` to the next even number so mapped APO readers hot-reload on the very next 10 ms tick!
+pub fn write_live_params(path: &std::path::Path, params: &LiveParams) -> std::io::Result<LiveParams> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)?;
+
+    // Read previous seq if already initialized
+    let mut prev_seq = 0u32;
+    let mut old_buf = [0u8; 64];
+    if f.read_exact(&mut old_buf).is_ok() {
+        let old = unsafe { core::ptr::read_unaligned(old_buf.as_ptr() as *const LiveParams) };
+        if old.magic == LIVE_PARAMS_MAGIC {
+            prev_seq = old.seq;
+        }
+    }
+
+    let next_even = (prev_seq & !1).wrapping_add(2);
+    let next_even = if next_even == 0 { 2 } else { next_even };
+
+    let mut out = *params;
+    out.magic = LIVE_PARAMS_MAGIC;
+    out.seq = next_even;
+
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &out as *const LiveParams as *const u8,
+            core::mem::size_of::<LiveParams>(),
+        )
+    };
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    Ok(out)
+}
+
+/// Complete real-time mono voice processor with two live-switchable modes:
+/// - **AI 10 ms (`ProcessingMode::Ai10ms`)**: Fused 80 Hz HPF + AVX2+FMA3 RNNoise (zero-buffer 480-sample fast-path) + smooth VAD gate + make-up gain + soft limiter
+/// - **Zero-Latency 0 ms (`ProcessingMode::ZeroLatency0ms`)**: Pure time-domain HPF + fast hysteresis noise gate + make-up gain + soft limiter (exact 0-sample delay!)
 pub struct VoiceProcessor {
     denoiser: Box<DenoiseState>,
     hpf: HighPass2,
     sample_rate: f32,
 
-    // Parameters (normalized [0.0, 1.0])
-    pub vad_threshold: f32, // 0.00..1.00 (default 0.80 = 80%)
+    // Parameters (normalized [0.0, 1.0] + mode)
+    pub mode: ProcessingMode,
+    pub vad_threshold: f32, // 0.00..1.00 (default 0.80 = 80% VAD / -34.4 dBFS gate open)
     pub grace_param: f32,   // 0.00..1.00 -> 0..500 ms (default 0.40 = 200 ms)
     pub hpf_param: f32,     // 0.00..1.00 -> 0..200 Hz (default 0.40 = 80 Hz)
     pub gain_param: f32,    // 0.00..1.00 -> 0..+12 dB (default 0.333 = +4.0 dB)
@@ -229,16 +346,29 @@ pub struct VoiceProcessor {
     output_gain_lin: f32,
     attack_coeff: f32,
     release_coeff: f32,
+    zl_env_atk: f32,
+    zl_env_rel: f32,
+    zl_gate_atk: f32,
+    zl_gate_rel: f32,
+    zl_open_lin: f32,
+    zl_close_lin: f32,
+    zl_hold_samples_max: u32,
 
     // Fixed frame buffers (zero heap allocation in audio loop)
     in_buf: [f32; FRAME_SIZE],
     out_buf: [f32; FRAME_SIZE],
     pos: usize,
 
-    // Smooth VAD gate state
+    // Smooth AI VAD gate state
     grace_frames_left: u32,
     gate_target: f32,
     gate_gain: f32,
+
+    // Zero-latency time-domain noise gate state
+    zl_env: f32,
+    zl_open: bool,
+    zl_hold_left: u32,
+    zl_gain: f32,
 }
 
 impl VoiceProcessor {
@@ -248,22 +378,50 @@ impl VoiceProcessor {
             denoiser: DenoiseState::new(),
             hpf: HighPass2::new(80.0, sr),
             sample_rate: sr,
+            mode: ProcessingMode::Ai10ms,
             vad_threshold: 0.80,
-            grace_param: 0.40,    // 200 ms
-            hpf_param: 0.40,      // 80 Hz
+            grace_param: 0.40,      // 200 ms
+            hpf_param: 0.40,        // 80 Hz
             gain_param: 4.0 / 12.0, // +4.0 dB broadcast make-up gain
             output_gain_lin: 1.0,
             attack_coeff: 0.0,
             release_coeff: 0.0,
+            zl_env_atk: 0.0,
+            zl_env_rel: 0.0,
+            zl_gate_atk: 0.0,
+            zl_gate_rel: 0.0,
+            zl_open_lin: 0.0,
+            zl_close_lin: 0.0,
+            zl_hold_samples_max: 0,
             in_buf: [0.0; FRAME_SIZE],
             out_buf: [0.0; FRAME_SIZE],
             pos: 0,
             grace_frames_left: 0,
             gate_target: 0.0,
             gate_gain: 0.0,
+            zl_env: 0.0,
+            zl_open: false,
+            zl_hold_left: 0,
+            zl_gain: 0.0,
         };
         p.update_coeffs();
         p
+    }
+
+    pub fn apply_live_params(&mut self, lp: &LiveParams) {
+        let next_mode = ProcessingMode::from_u32(lp.mode);
+        if next_mode != self.mode {
+            // Reset internal buffers cleanly on mode switch to prevent stale audio clicks
+            self.pos = 0;
+            self.in_buf.fill(0.0);
+            self.out_buf.fill(0.0);
+            self.mode = next_mode;
+        }
+        self.vad_threshold = lp.vad_threshold.clamp(0.0, 1.0);
+        self.grace_param = (lp.grace_ms / 500.0).clamp(0.0, 1.0);
+        self.hpf_param = (lp.hpf_hz / 200.0).clamp(0.0, 1.0);
+        self.gain_param = (lp.gain_db / 12.0).clamp(0.0, 1.0);
+        self.update_coeffs();
     }
 
     pub fn is_avx2_enabled(&self) -> bool {
@@ -283,6 +441,19 @@ impl VoiceProcessor {
         self.output_gain_lin = 10.0f32.powf(gain_db * 0.05);
         self.attack_coeff = 1.0 - (-1.0 / (0.002 * self.sample_rate)).exp();
         self.release_coeff = 1.0 - (-1.0 / (0.025 * self.sample_rate)).exp();
+
+        // Zero-latency time-domain gate coefficients:
+        // vad_threshold [0..1] maps open threshold to [-60..-28 dBFS] (default 0.80 -> -34.4 dBFS),
+        // with 6 dB hysteresis below open threshold so word tails never chatter.
+        let open_db = -60.0 + self.vad_threshold.clamp(0.0, 1.0) * 32.0;
+        let close_db = open_db - 6.0;
+        self.zl_open_lin = 10.0f32.powf(open_db * 0.05);
+        self.zl_close_lin = 10.0f32.powf(close_db * 0.05);
+        self.zl_env_atk = 1.0 - (-1.0 / (0.0005 * self.sample_rate)).exp(); // 0.5 ms fast peak attack
+        self.zl_env_rel = 1.0 - (-1.0 / (0.030 * self.sample_rate)).exp();  // 30 ms smooth envelope release
+        self.zl_gate_atk = 1.0 - (-1.0 / (0.0015 * self.sample_rate)).exp(); // 1.5 ms click-free gate open
+        self.zl_gate_rel = 1.0 - (-1.0 / (0.050 * self.sample_rate)).exp();  // 50 ms natural fade-out
+        self.zl_hold_samples_max = ((self.grace_param * 0.500) * self.sample_rate).round() as u32;
     }
 
     pub fn reset(&mut self) {
@@ -294,6 +465,10 @@ impl VoiceProcessor {
         self.grace_frames_left = 0;
         self.gate_target = 0.0;
         self.gate_gain = 0.0;
+        self.zl_env = 0.0;
+        self.zl_open = false;
+        self.zl_hold_left = 0;
+        self.zl_gain = 0.0;
     }
 
     #[inline(always)]
@@ -312,10 +487,82 @@ impl VoiceProcessor {
         }
     }
 
+    /// Pure time-domain zero-latency path: EXACTLY 0 samples (0.00 ms) algorithmic delay.
+    /// Fused 2nd-order Butterworth HPF + hysteresis noise gate + make-up gain + soft limiter.
+    unsafe fn process_zero_latency_raw(&mut self, in_ptr: *const f32, out_ptr: *mut f32, n: usize) {
+        let _ftz = FtzDazGuard::enter();
+        let gain_lin = self.output_gain_lin;
+        let gate_disabled = self.vad_threshold <= 0.001;
+        let env_atk = self.zl_env_atk;
+        let env_rel = self.zl_env_rel;
+        let g_atk = self.zl_gate_atk;
+        let g_rel = self.zl_gate_rel;
+        let open_th = self.zl_open_lin;
+        let close_th = self.zl_close_lin;
+        let hold_max = self.zl_hold_samples_max;
+
+        let mut env = self.zl_env;
+        let mut is_open = self.zl_open;
+        let mut hold_left = self.zl_hold_left;
+        let mut g = self.zl_gain;
+
+        for i in 0..n {
+            let x = self.hpf.process(*in_ptr.add(i));
+            if gate_disabled {
+                *out_ptr.add(i) = soft_limit(x * gain_lin);
+                continue;
+            }
+
+            let ax = x.abs();
+            let ec = if ax > env { env_atk } else { env_rel };
+            env += ec * (ax - env);
+
+            if env >= open_th {
+                is_open = true;
+                hold_left = hold_max;
+            } else if is_open {
+                if env >= close_th {
+                    hold_left = hold_max;
+                } else if hold_left > 0 {
+                    hold_left -= 1;
+                } else {
+                    is_open = false;
+                }
+            }
+
+            let target = if is_open { 1.0 } else { 0.0 };
+            let gc = if target > g { g_atk } else { g_rel };
+            g += gc * (target - g);
+            if g < 1e-6 && !is_open {
+                g = 0.0;
+            }
+            *out_ptr.add(i) = soft_limit(x * gain_lin * g);
+        }
+
+        self.zl_env = env;
+        self.zl_open = is_open;
+        self.zl_hold_left = hold_left;
+        self.zl_gain = g;
+    }
+
     /// Process arbitrary mono buffer (safe for in-place `in_ptr == out_ptr`!).
-    /// Uses ZERO-BUFFER direct 480-sample fast-path whenever `pos == 0 && remaining >= 480`
-    /// (cutting an entire 10 ms frame of latency on standard 10 ms Windows audiodg ticks!).
+    /// Dispatches cleanly between `Ai10ms` (10.00 ms zero-buffer fast-path),
+    /// `ZeroLatency0ms` (0.00 ms time-domain DSP), and `Bypass` (bit-exact passthrough).
     pub unsafe fn process_raw(&mut self, in_ptr: *const f32, out_ptr: *mut f32, n: usize) {
+        match self.mode {
+            ProcessingMode::Bypass => {
+                if in_ptr != out_ptr as *const f32 {
+                    core::ptr::copy_nonoverlapping(in_ptr, out_ptr, n);
+                }
+                return;
+            }
+            ProcessingMode::ZeroLatency0ms => {
+                self.process_zero_latency_raw(in_ptr, out_ptr, n);
+                return;
+            }
+            ProcessingMode::Ai10ms => {}
+        }
+
         let _ftz = FtzDazGuard::enter();
         let grace_frames_max = ((self.grace_param * 500.0) / 10.0).round() as u32;
         let atk = self.attack_coeff;
@@ -434,6 +681,41 @@ mod tests {
         assert!(
             onset_delay <= 500,
             "Expected <= 10.4 ms (~480 samples) onset latency on aligned 480-sample fast-path, got {onset_delay} samples"
+        );
+    }
+
+    #[test]
+    fn zero_latency_mode_has_zero_sample_delay_and_gates_noise() {
+        let mut proc = VoiceProcessor::new();
+        proc.mode = ProcessingMode::ZeroLatency0ms;
+        proc.vad_threshold = 0.80; // -34.4 dBFS open threshold
+        proc.hpf_param = 0.40;     // 80 Hz HPF
+        proc.gain_param = 0.0;     // 0 dB
+        proc.update_coeffs();
+
+        // 1. Ambient noise at -50 dBFS (0.00316) must stay completely gated
+        let noise = vec![0.002f32; FRAME_SIZE * 10];
+        let mut out_noise = vec![0.0f32; noise.len()];
+        unsafe { proc.process_raw(noise.as_ptr(), out_noise.as_mut_ptr(), noise.len()) };
+        let max_noise = out_noise.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(max_noise < 1e-4, "Noise floor leaked through zero-latency gate: {max_noise}");
+
+        // 2. Step voice signal (-12 dBFS = 0.25) with gate off must appear on sample 0 (EXACT 0-sample delay!)
+        proc.vad_threshold = 0.0;
+        proc.update_coeffs();
+        let mut sig = vec![0.0f32; 960];
+        let onset = 480usize;
+        for i in onset..960 {
+            let tt = (i - onset) as f32 / 48_000.0;
+            sig[i] = 0.25 * (2.0 * core::f32::consts::PI * 1000.0 * tt).sin();
+        }
+        let mut out = vec![0.0f32; 960];
+        unsafe { proc.process_raw(sig.as_ptr(), out.as_mut_ptr(), 960) };
+        let first_idx = out.iter().position(|&v| v.abs() > 0.01).expect("signal must emerge");
+        assert!(
+            first_idx - onset <= 2,
+            "Expected 0-sample latency in ZeroLatency0ms mode, got {} samples",
+            first_idx - onset
         );
     }
 }

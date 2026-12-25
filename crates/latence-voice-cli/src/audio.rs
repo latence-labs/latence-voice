@@ -4,8 +4,8 @@
 
 use crate::backup::SavedRegValue;
 use crate::registry::{
-    mmdevice_fx_subkey, mmdevice_props_subkey, read_value, EQAPO_PREMIX_CLSID, PKEY_DISABLE_SYSFX,
-    PKEY_FX_SFX_CLSID,
+    mmdevice_fx_subkey, mmdevice_props_subkey, read_value, EQAPO_PREMIX_CLSID, LATENCE_APO_CLSID,
+    PKEY_DISABLE_SYSFX, PKEY_FX_SFX_CLSID,
 };
 use windows::core::Interface;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -35,6 +35,7 @@ pub struct AudioEndpointInfo {
     pub friendly_name: String,
     pub is_default: bool,
     pub is_fifine_am8: bool,
+    pub native_apo_bound: bool,
     pub eqapo_bound: bool,
     pub sysfx_disabled: Option<bool>,
 }
@@ -137,10 +138,12 @@ pub fn list_endpoints(is_capture: bool) -> Result<Vec<AudioEndpointInfo>, String
             let friendly_name = get_prop_string(&dev, &PKEY_Device_FriendlyName);
 
             let fx_key = mmdevice_fx_subkey(flow_str, &guid);
-            let eqapo_bound = match read_value(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_CLSID) {
-                SavedRegValue::String(s) => s.eq_ignore_ascii_case(EQAPO_PREMIX_CLSID),
-                _ => false,
+            let sfx_clsid = match read_value(HKEY_LOCAL_MACHINE, &fx_key, PKEY_FX_SFX_CLSID) {
+                SavedRegValue::String(s) => s,
+                _ => String::new(),
             };
+            let native_apo_bound = sfx_clsid.eq_ignore_ascii_case(LATENCE_APO_CLSID);
+            let eqapo_bound = sfx_clsid.eq_ignore_ascii_case(EQAPO_PREMIX_CLSID);
             let sysfx_disabled = match read_value(HKEY_LOCAL_MACHINE, &fx_key, PKEY_DISABLE_SYSFX) {
                 SavedRegValue::Dword(v) => Some(v != 0),
                 _ => None,
@@ -152,6 +155,7 @@ pub fn list_endpoints(is_capture: bool) -> Result<Vec<AudioEndpointInfo>, String
                 guid,
                 flow: flow_str,
                 friendly_name,
+                native_apo_bound,
                 eqapo_bound,
                 sysfx_disabled,
             });
